@@ -5,7 +5,7 @@ const item = (symbol: string): ScreeningItem => ({ symbol, sharpe: 1.1, exchange
   groups: { STRONG: { score: 71.4, met_count: 5, total_count: 7, unavailable_count: 0 }, ACCUMULATION: { score: 57.1, met_count: 4, total_count: 7, unavailable_count: 0 }, DISTRIBUTION: { score: 14.3, met_count: 1, total_count: 7, unavailable_count: 0 } },
   eligible: true, status: "ELIGIBLE" });
 async function fixture(page: Page, mode = "ready") {
-  const state = { mode, calls: [] as string[], results: [] as string[], details: [] as string[], mutations: [] as string[] };
+  const state = { mode, calls: [] as string[], results: [] as string[], boards: [] as string[], details: [] as string[], mutations: [] as string[] };
   await page.route("**/api/v1/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.slice(8);
     const json = (data: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
@@ -16,17 +16,32 @@ async function fixture(page: Page, mode = "ready") {
     if (path === "screenings/latest") {
       if (state.mode === "unpaid") return json({ code: "SCREENING_SUBSCRIPTION_REQUIRED" },403);
       if (state.mode === "network") return json({ code: "BACKEND_UNAVAILABLE" },502);
-      if (state.mode === "waiting") return json({ code: "SCREENING_NOT_READY", latest_attempt: { status: "FAILED", target_session: "2026-10-16", slot: "AM" } },503);
-      return json({ id: state.mode === "new" ? "new-run" : "ready-run", target_session: "2026-10-16", published_at: 1792123200, stale: state.mode === "stale", refresh_after_seconds: 60 });
+      if (state.mode === "waiting") return json({ code: "SCREENING_NOT_READY", latest_attempt: { reason: "TASK_DEADLINE" } },503);
+      return json({ id: state.mode === "new" ? "new-run" : "ready-run", target_session: "2026-10-16", published_at: 1792123200, stale: state.mode === "stale", refresh_after_seconds: 60, screening_quota: { limit: 20, used: state.results.length + state.boards.length, remaining: Math.max(0, 20 - state.results.length - state.boards.length) },
+        expected_session: "2026-10-16", expected_slot: "PM", latest_attempt: { target_session: "2026-10-16", slot: "PM", status: state.mode === "stale" ? "FAILED" : "READY" }, stale_reasons: state.mode === "stale" ? ["LATEST_RUN_UNAVAILABLE"] : [] });
     }
-    const match = path.match(/^screenings\/(.+)\/board$/);
+    const board = path.match(/^screenings\/(.+)\/board$/);
+    if (board) {
+      // "legacy" mimics a quantik-server without the /board route: FastAPI's plain 404.
+      if (state.mode === "legacy") return json({ detail: "Not Found" }, 404);
+      state.boards.push(board[1]);
+      if (state.mode === "quota") return json({ code: "SCREENING_QUOTA_EXCEEDED" },403);
+      if (state.mode === "network") return json({ code: "BACKEND_UNAVAILABLE" },502);
+      const first = board[1] === "new-run" ? "VCB" : "FPT";
+      return json({ run_id: board[1], overall: [first,"HPG","MBB","SSI","VNM","SHOULD_NOT_SHOW"].map(symbol => ({ ...item(symbol), data_session: "2026-10-16", stale_sessions: 0 })),
+        distribution: ["BAD1","BAD2","BAD3","BAD4","BAD5","BAD6"].map(symbol => ({ ...item(symbol), data_session: symbol === "BAD1" ? "2026-10-14" : "2026-10-16", stale_sessions: symbol === "BAD1" ? 2 : 0 })) });
+    }
+    const match = path.match(/^screenings\/(.+)\/results$/);
     if (match) {
       state.results.push(url.search);
+      if (state.mode === "quota") return json({ code: "SCREENING_QUOTA_EXCEEDED" },403);
       if (state.mode === "network") return json({ code: "BACKEND_UNAVAILABLE" },502);
-      if (state.mode === "exhausted") return json({code: "SCREENING_QUOTA_EXCEEDED"}, 403);
+      const group = url.searchParams.get("group");
+      expect(["OVERALL", "DISTRIBUTION"]).toContain(group);
       const first = match[1] === "new-run" ? "VCB" : "FPT";
       // An oversized fixture also verifies the UI never displays a sixth row.
-      return json({ run_id: match[1], overall: [first,"HPG","MBB","SSI","VNM","SHOULD_NOT_SHOW"].map(item), distribution: ["BAD1","BAD2","BAD3","BAD4","BAD5","BAD6"].map(item) });
+      const items = (group === "OVERALL" ? [first,"HPG","MBB","SSI","VNM","SHOULD_NOT_SHOW"] : ["BAD1","BAD2","BAD3","BAD4","BAD5","BAD6"]).map(item);
+      return json({ run_id: match[1], group, items });
     }
     const detail = path.match(/^screenings\/(.+)\/symbols\/(.+)$/);
     if (detail) {
@@ -57,8 +72,8 @@ test("Screening: banner chỉ đọc kết quả sau khi kích hoạt", async ({
 
 test("Screening: hai bảng top 5 đầy đủ thông tin và modal", async ({ page }, testInfo) => {
   const state = await fixture(page); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
-  const best = page.getByRole("region", { name:"5 mã tốt nhất", exact:true });
-  const worst = page.getByRole("region", { name:"5 mã nên tránh nhất", exact:true });
+  const best = page.getByRole("region", { name:"5 mã xếp hạng cao nhất", exact:true });
+  const worst = page.getByRole("region", { name:"5 mã cần thận trọng", exact:true });
   await expect(best.locator("tbody tr")).toHaveCount(5);
   await expect(worst.locator("tbody tr")).toHaveCount(5);
   await expect(page.getByText("SHOULD_NOT_SHOW")).toHaveCount(0);
@@ -67,8 +82,14 @@ test("Screening: hai bảng top 5 đầy đủ thông tin và modal", async ({ p
   await expect(page.getByLabel("Tìm mã", { exact:true })).toHaveCount(0);
   await expect(page.getByLabel("Số mã / trang")).toHaveCount(0);
   for (const table of [best, worst]) {
+    // Fork sheet: only columns with data are rendered; fixture items carry sharpe only.
     await expect(table.locator("thead button")).toHaveText(["Mã", "Sharpe"]);
+    await expect(table.locator('[data-sheet-column="score"]')).toHaveCount(0);
+    for (const label of ["Chất lượng dữ liệu", "Điểm dữ liệu", "Cảnh báo dữ liệu", "Biến động mô phỏng", "Lợi nhuận gộp (%)", "Đồng thuận (%)", "Đạt bộ lọc", "RiskPctNAV"]) {
+      await expect(table.getByRole("columnheader", { name: label, exact: true })).toHaveCount(0);
+    }
     await expect(table.getByRole("link", { name: /Kích hoạt phân tích quant chi tiết/ })).toHaveCount(5);
+    await expect(table.getByRole("columnheader", { name:"Sharpe", exact:true })).toHaveCount(1);
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth+1)).toBeTruthy();
   await page.screenshot({ path:testInfo.outputPath("screening-table.png"), fullPage:true });
@@ -128,7 +149,7 @@ test("Screening sheet: giữ đúng đơn vị, điều kiện, chú giải và 
       overall: [enriched, item("HPG"), item("MBB"), item("SSI"), item("VNM")], distribution: [item("BAD1")] }) });
   });
   await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
-  const best = page.getByRole("region", { name: "5 mã tốt nhất", exact: true });
+  const best = page.getByRole("region", { name: "5 mã xếp hạng cao nhất", exact: true });
   const row = best.locator("tbody tr").first();
   expect((await row.boundingBox())!.height).toBeLessThan(100);
   await expect(row.locator("th")).toContainText("Công ty Cổ phần FPT");
@@ -188,13 +209,13 @@ test("Screening: gói hết hiệu lực dẫn mua và không tải danh sách",
 test("Screening: chờ dữ liệu không lộ nguyên nhân vận hành", async ({ page }) => {
   await fixture(page,"waiting"); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
   await expect(page.getByRole("heading",{ name:"Chưa có kết quả được công bố",exact:true })).toBeVisible();
-  await expect(page.getByText(/Ca AM ngày 16\/10\/2026: xử lý chưa thành công/)).toBeVisible();
+  await expect(page.getByText(/TASK_DEADLINE|quá hạn xử lý|Lần xử lý gần nhất/)).toHaveCount(0);
 });
 
 test("Screening: giữ ngày dữ liệu và bản cũ khi cập nhật lỗi", async ({ page }) => {
   await page.clock.install();
   const state=await fixture(page,"stale"); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
-  await expect(page.getByText("Dữ liệu ngày 16/10/2026",{ exact:true })).toBeVisible();
+  await expect(page.getByText(/^Phiên 16\/10\/2026 · Công bố /)).toBeVisible();
   await expect(page.getByText(/Đang hiển thị kết quả gần nhất/)).toBeVisible();
   await expect(page.getByRole("button",{ name:"FPT", exact:true })).toBeVisible();
   state.mode="network"; await page.clock.fastForward(61000);
@@ -207,15 +228,15 @@ test("Screening: chỉ hiện cột có dữ liệu, tải lại cùng phiên kh
   const state = await fixture(page);
   await page.goto("/screener");
   await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
-  const best = page.getByRole("region", { name: "5 mã tốt nhất", exact: true });
+  const best = page.getByRole("region", { name: "5 mã xếp hạng cao nhất", exact: true });
   await expect(best.getByRole("button", { name: "Dữ liệu quét hiện có", exact: true })).toHaveCount(0);
   await expect(best.getByRole("button", { name: "Theo mẫu Google Sheet · 34 cột", exact: true })).toHaveCount(0);
   await expect(best.getByRole("navigation")).toHaveCount(0);
   await expect(best.locator("thead th")).toHaveCount(2);
   await expect(best.locator('[data-sheet-column="score"]')).toHaveCount(0);
-  await page.getByRole("button", {name: /Cập nhật kết quả/}).click();
-  await expect(page.getByRole("button", {name: /Cập nhật kết quả/})).toBeEnabled();
-  expect(state.results).toHaveLength(1);
+  await page.getByRole("button", { name: "Kiểm tra bản mới ↻" }).click();
+  await expect(page.getByRole("button", { name: "Kiểm tra bản mới ↻" })).toBeEnabled();
+  expect(state.boards).toHaveLength(1);
   expect(state.calls.some(path => path.startsWith("analyses"))).toBeFalsy();
   expect(state.mutations).toEqual([]);
 });
@@ -228,15 +249,69 @@ test("Screening: bỏ Watchlist và các tab thừa, giữ banner và hai bảng
   await expect(page.getByRole("button", { name: "Kích hoạt kết quả", exact: true })).toBeVisible();
   expect(state.calls.filter(path => path.startsWith("screenings/") || path.startsWith("analyses"))).toEqual([]);
   await page.getByRole("button", { name: "Kích hoạt kết quả", exact: true }).click();
-  for(const title of ["5 mã tốt nhất","5 mã nên tránh nhất"])await expect(page.getByRole("region",{name:title,exact:true}).locator("tbody tr")).toHaveCount(5);
+  for(const title of ["5 mã xếp hạng cao nhất","5 mã cần thận trọng"])await expect(page.getByRole("region",{name:title,exact:true}).locator("tbody tr")).toHaveCount(5);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy();
   expect(state.mutations).toEqual([]);
 });
 
-test("Screening: hết hạn mức hiển thị giờ đặt lại", async ({ page }) => {
-  await fixture(page, "exhausted");
-  await page.goto("/screener");
-  await page.getByRole("button", {name: "Kích hoạt kết quả"}).click();
-  await expect(page.getByText(/Đã dùng hết lượt xem quét toàn sàn/)).toBeVisible();
-  await expect(page.getByRole("link", {name: "Xem các gói phân tích"})).toHaveCount(0);
+test("Screening: chỉ /latest được thăm dò, /results không bị tính quota lại khi cùng bản công bố", async ({ page }) => {
+  await page.clock.install();
+  const state = await fixture(page); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
+  await expect(page.getByRole("button", { name: "FPT", exact: true })).toBeVisible();
+  expect(state.boards).toHaveLength(1);
+  expect(state.results).toHaveLength(0);
+  await expect(page.getByText(/Còn 19\/20 lượt xem hôm nay/)).toBeVisible();
+  await page.clock.fastForward(61000);
+  await expect.poll(() => state.calls.filter(path => path === "screenings/latest").length, { timeout: 15000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.getByRole("button", { name: "Kiểm tra bản mới ↻" })).toBeEnabled();
+  await page.getByRole("button", { name: "Kiểm tra bản mới ↻" }).click();
+  await expect.poll(() => state.calls.filter(path => path === "screenings/latest").length, { timeout: 15000 }).toBeGreaterThanOrEqual(3);
+  expect(state.boards).toHaveLength(1);
+  // Reopening a detail already read in this tab is not charged again.
+  await page.getByRole("button", { name: "FPT", exact: true }).click();
+  await expect(page.getByRole("dialog").getByText("Quan sát vùng hỗ trợ.")).toBeVisible();
+  await page.getByRole("button", { name: "Đóng", exact: true }).click();
+  await page.getByRole("button", { name: "FPT", exact: true }).click();
+  await expect(page.getByRole("dialog").getByText("Quan sát vùng hỗ trợ.")).toBeVisible();
+  expect(state.details.filter(path => path.endsWith("/FPT"))).toHaveLength(1);
+});
+
+test("Screening: hết lượt xem trong ngày không bị báo nhầm là thiếu gói", async ({ page }) => {
+  await fixture(page, "quota"); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
+  await expect(page.getByRole("heading", { name: "Đã dùng hết lượt xem quét hôm nay", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Cần gói phân tích còn hiệu lực", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Xem các gói phân tích" })).toHaveCount(0);
+});
+
+test("Screening: một lượt /board cho cả hai bảng, Quant link giữ phiên quét, cập nhật cột Quant có chủ đích", async ({ page }) => {
+  const state = await fixture(page); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
+  await expect(page.getByRole("button", { name: "FPT", exact: true })).toBeVisible();
+  expect(state.boards).toEqual(["ready-run"]);
+  expect(state.results).toEqual([]);
+  const best = page.getByRole("region", { name: "5 mã xếp hạng cao nhất", exact: true });
+  await expect(best.locator("tbody tr")).toHaveCount(5);
+  await expect(best.getByRole("link", { name: /FPT/ }).first()).toHaveAttribute("href", "/analysis?symbol=FPT&target_session=2026-10-16");
+  await page.getByRole("button", { name: "Cập nhật cột Quant · dùng 1 lượt xem" }).click();
+  await expect.poll(() => state.boards.length).toBe(2);
+  await page.getByRole("button", { name: "BAD1", exact: true }).click();
+  await expect(page.getByRole("dialog").getByText(/Phiên quét 16\/10\/2026 · Giá ngày 14\/10\/2026 \(trễ 2 phiên\)/)).toBeVisible();
+  await expect(page.getByRole("dialog").getByRole("link", { name: "Phân tích Quant ↗" })).toHaveAttribute("href", "/analysis?symbol=BAD1&target_session=2026-10-16");
+});
+
+test("Screening: máy chủ chưa có /board thì quay về /results, không thử lại /board", async ({ page }) => {
+  await page.clock.install();
+  const state = await fixture(page, "legacy"); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
+  await expect(page.getByRole("button", { name: "FPT", exact: true })).toBeVisible();
+  expect(state.results.sort()).toEqual(["?group=DISTRIBUTION", "?group=OVERALL"]);
+  await expect(page.getByRole("button", { name: "Cập nhật cột Quant · dùng 1 lượt xem" })).toHaveCount(0);
+  state.mode = "new";
+  await page.clock.fastForward(61000);
+  await expect(page.getByRole("button", { name: "VCB", exact: true })).toBeVisible();
+  expect(state.calls.filter(path => path.endsWith("/board"))).toHaveLength(1);
+  expect(state.boards).toEqual([]);
+});
+
+test("Screening: hiện lý do bản cũ và trạng thái phiên dự kiến", async ({ page }) => {
+  await fixture(page, "stale"); await page.goto("/screener"); await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
+  await expect(page.getByText(/Phiên dự kiến: 16\/10\/2026 \(ca chiều\)\. Lần quét ca chiều ngày 16\/10\/2026: xử lý chưa thành công\. · Ca mới nhất chưa công bố thành công/)).toBeVisible();
 });

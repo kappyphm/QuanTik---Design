@@ -1,6 +1,8 @@
 import { api } from "./api/client";
 import { getMarketCandles, getMarketLatest } from "./api/market";
 import type { ScreeningLatest, ScreeningResults } from "./api/screening";
+import { at, moduleReading } from "./quant-reader";
+import { analysisReason, type AnalysisReport } from "./api/analysis";
 import type { Asset } from "./portfolio-engine";
 
 /** Phân ngành ICB (mã 4 số của nguồn dữ liệu) sang tên hiển thị. */
@@ -76,4 +78,23 @@ export async function loadSharedPortfolioAssets(definitions: { symbol: string; b
     return [asset.symbol, variance] as const;
   }));
   return { assets, resources, variances, observations: aligned.labels.length, labels: aligned.labels };
+}
+
+/** Chuẩn hóa đầu ra đã công bố; chỉ nhận đúng mã, phiên, ca và section khả dụng. Không fallback sang dữ liệu mẫu. */
+export function publishedPortfolioEvidence(symbol: string, session: string, input: { screening?: { latest: ScreeningLatest; results: ScreeningResults }; report?: AnalysisReport }) {
+  const publication = input.screening, report = input.report;
+  const scanState = !publication ? "MISSING" : publication.latest.id !== publication.results.run_id || publication.latest.target_session !== session ? "MISMATCH" : publication.latest.stale ? "STALE" : "AVAILABLE";
+  const item = scanState === "AVAILABLE" ? publication!.results.items.find(i => i.symbol === symbol) : undefined;
+  const reportState = !report ? "MISSING" : report.symbol !== symbol || (report.target_session || report.data_as_of.slice(0, 10)) !== session ? "MISMATCH" : "AVAILABLE";
+  const section = (name: string) => reportState === "AVAILABLE" && report!.sections[name]?.status === "AVAILABLE" ? report!.sections[name].metrics : null;
+  const value = (name: string, path: string) => { const v = at(section(name), path); return typeof v === "number" && Number.isFinite(v) ? v : null; };
+  const hasDecision = section("decision") !== null;
+  return {
+    symbol, session, screening: { status: scanState === "AVAILABLE" && !item ? "NOT_LISTED" : scanState, priceVnd: item?.price_vnd ?? null, eligible: item?.eligible ?? null, groups: item?.groups ?? null },
+    quant: { status: reportState, beta: value("technical", "alpha.cross_sectional.beta"),
+      action: hasDecision && typeof report!.decision.action === "string" ? report!.decision.action : null,
+      executable: hasDecision && typeof report!.decision.executable === "boolean" ? report!.decision.executable : null,
+      reasons: hasDecision && Array.isArray(report!.decision.reason_codes) ? report!.decision.reason_codes.filter((c): c is string => typeof c === "string").map(analysisReason) : [],
+      readings: ["statistics", "technical", "garch", "hmm", "liquidity"].flatMap(name => { const metrics = section(name); return metrics ? [{ module: name, text: moduleReading(name, metrics) }] : [] }) },
+  };
 }

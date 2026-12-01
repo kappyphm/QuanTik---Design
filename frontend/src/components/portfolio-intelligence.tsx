@@ -5,11 +5,12 @@ import { ArrowRight, Download, Plus, Pencil, Trash2, ShieldAlert, Layers3, Activ
 import { PositionEditor } from "./portfolio-position-editor";
 import { loadPortfolioData, money, pct, type PortfolioData } from "@/lib/portfolio";
 import { getAccountPortfolio, putAccountPortfolio } from "@/lib/api/market";
-import { addPortfolioPurchases, portfolioRisk, validatePortfolio, type Asset, type Portfolio, type Position } from "@/lib/portfolio-engine";
+import { addPortfolioPurchases, portfolioRisk, SELL_COST_RATE, validatePortfolio, type Asset, type Portfolio, type Position } from "@/lib/portfolio-engine";
 import { portfolioMarketSnapshot, portfolioValuation } from "@/lib/portfolio-market";
 import type { AgrEquitySnapshot } from "@/lib/agr-priceboard";
 import { defaultScenario, scenarioPresets, defaultLimits, simulatePortfolio, deterministicImpact, rebalancePreview, type Scenario, type Limits } from "@/lib/portfolio-simulation";
 import { quantModel } from "@/lib/portfolio-quant-adapter";
+import { ModelDisclaimer } from "./model-disclaimer";
 import s from "./portfolio.module.css";
 
 type Simulation = ReturnType<typeof simulatePortfolio>;
@@ -17,6 +18,8 @@ type Plan = ReturnType<typeof rebalancePreview>;
 const tabs = ["Tổng quan", "Rủi ro & tương quan", "Kịch bản biến động", "Action plan"];
 const storageKey = "quantik.portfolio.v1";
 const signedMoney = (value: number) => `${value > 0 ? "+" : ""}${money(value)}`;
+/** Fork adapter throws when a symbol has no registered variance; never fail the whole table for it. */
+const safeModel = (symbol: string) => { try { return quantModel(symbol); } catch { return null; } };
 
 export function PortfolioIntelligence() {
   const [data, setData] = useState<PortfolioData | null>(null);
@@ -78,8 +81,11 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
   const canModel = missingModels.length === 0 && valuation.total !== null;
   const risk = useMemo(() => canModel ? portfolioRisk(portfolio, modeledAssets) : null, [canModel, portfolio, modeledAssets]);
   const prices = valuation.holdings.map(holding => holding.price);
-  const simulationKey = JSON.stringify({portfolio,scenario,prices});
-  const planKey = JSON.stringify({portfolio,scenario,limits,prices});
+  const activeScenario = useMemo(() => ({ ...scenario,
+    symbol: modeledAssets.some(a => a.symbol === scenario.symbol) ? scenario.symbol : modeledAssets[0]?.symbol ?? scenario.symbol,
+    sector: modeledAssets.some(a => a.sector === scenario.sector) ? scenario.sector : modeledAssets[0]?.sector ?? scenario.sector }), [scenario, modeledAssets]);
+  const simulationKey = JSON.stringify({portfolio,scenario:activeScenario,prices});
+  const planKey = JSON.stringify({portfolio,scenario:activeScenario,limits,prices});
   const largest = risk && [...risk.holdings].sort((a,b)=>b.weight-a.weight)[0];
   const biggestRisk = risk && [...risk.holdings].sort((a,b)=>b.riskContribution-a.riskContribution)[0];
   const concentrated = largest && largest.weight > limits.stock;
@@ -117,9 +123,9 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
     // Cho trình duyệt vẽ trạng thái chạy trước phép tính đồng bộ có giới hạn.
     window.setTimeout(() => {
       try {
-        if(kind==="scenario") setRun({key:simulationKey,result:simulatePortfolio(portfolio,modeledAssets,scenario),portfolio,assets:modeledAssets});
-        else setPlan({key:planKey,result:rebalancePreview(portfolio,modeledAssets,limits,scenario),scenario:{...scenario},limits:{...limits}});
-        setStatus(kind==="scenario" ? "Đã chạy 1.200 đường mô phỏng." : "Đã kiểm chứng phương án bằng cùng seed và giả định.");
+        if(kind==="scenario") setRun({key:simulationKey,result:simulatePortfolio(portfolio,modeledAssets,activeScenario),portfolio,assets:modeledAssets});
+        else setPlan({key:planKey,result:rebalancePreview(portfolio,modeledAssets,limits,activeScenario),scenario:{...activeScenario},limits:{...limits}});
+        setStatus(kind==="scenario" ? "Đã chạy 4.000 đường mô phỏng Student-t có biên độ giá theo sàn." : "Đã kiểm chứng phương án bằng cùng seed và giả định.");
       } catch (e) { setError(e instanceof Error ? e.message : "Không thể tính kết quả."); }
       finally { setBusy(false); }
     },40);
@@ -131,7 +137,8 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
   };
   return <>
     <div className={s.actions} style={{ justifyContent: "flex-end", marginBottom: 12 }}><button className={s.button} onClick={exportCsv}><Download size={15}/>Xuất CSV</button><button className={`${s.button} ${s.primary}`} onClick={()=>setEditor("new")}><Plus size={16}/>Thêm vị thế</button></div>
-    <div className={s.notice}><Info size={16}/><span>{marketPricing ? `Giá AGR phiên ${market.tradingDate} · Giá khớp gần nhất hoặc giá tham chiếu.` : `Giá, ngành và nến lấy từ kết quả quét đã công bố gần nhất (phiên ${portfolioDataInfo.priceAsOf}). Beta từng mã và hệ số GARCH là giả định, ghi rõ ở phần phương pháp.`}</span></div>
+    <div className={s.notice}><Info size={16}/><span>{marketPricing ? `Giá AGR phiên ${market.tradingDate} · Giá khớp gần nhất hoặc giá tham chiếu.` : `Giá, ngành và nến lấy từ kết quả quét đã công bố gần nhất (phiên ${portfolioDataInfo.priceAsOf}). Beta từng mã là giả định, ghi rõ ở phần phương pháp.`}</span></div>
+    <ModelDisclaimer kind="portfolio"/>
     <div className={s.toolbar}>
       <label className={s.field}>Danh mục đang xem<select aria-label="Danh mục mẫu" value={sample} onChange={e=>{const index=Number(e.target.value); setPortfolio(structuredClone(portfolioSamples[index].portfolio));setSample(String(index));setUndo(null);setStatus(`Đã nạp ${portfolioSamples[index].name.toLowerCase()}.`);}}><option value="custom" disabled>Danh mục của bạn</option>{portfolioSamples.map((item,i)=><option key={item.name} value={i}>{item.name}</option>)}</select></label>
       <span className={s.muted}>Đơn vị: VND · {valuation.holdings.length} mã{risk ? ` · ${risk.sectors.length} ngành` : ""}</span>
@@ -146,8 +153,9 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
       {tab===0 && <>
         <div className={s.stats}>
           <Stat kind="capital" label="Tổng tài sản" value={valuation.total===null?"—":money(valuation.total)} note={valuation.total===null?"Chưa đủ giá để định giá danh mục":"Cổ phiếu + tiền mặt · VND"}/>
-          <Stat kind="return" label="Lãi / lỗ chưa thực hiện" value={valuation.profit===null?"—":signedMoney(valuation.profit)} note={valuation.profit===null?"Chưa đủ giá thị trường":`${pct(valuation.invested ? valuation.profit/valuation.invested : 0)} trên giá vốn cổ phiếu`} tone={valuation.profit===null?"":valuation.profit>=0?s.positive:s.negative}/>
+          <Stat kind="return" label="Lãi / lỗ chưa thực hiện" value={valuation.profit===null?"—":signedMoney(valuation.profit)} note={valuation.profit===null?"Chưa đủ giá thị trường":`${pct(valuation.invested ? valuation.profit/valuation.invested : 0)} trên giá vốn · nếu bán hết sau thuế phí ~0,25%: ${signedMoney(valuation.profit - (valuation.total!==null ? (valuation.total-portfolio.cash)*SELL_COST_RATE : 0))}`} tone={valuation.profit===null?"":valuation.profit>=0?s.positive:s.negative}/>
           {risk && <>
+            <Stat kind="risk" label="Độ tập trung (HHI)" value={risk.hhi.toFixed(2)} note={`Tương đương ${risk.effectiveHoldings.toFixed(1)} mã tỉ trọng bằng nhau`}/>
             <Stat kind="risk" label="Biến động năm" value={pct(risk.volatility)} note={`${portfolioDataInfo.observations} phiên lợi suất từ ${portfolioDataInfo.candles} nến thật dùng chung`}/>
             <Stat label="Beta danh mục" value={risk.beta.toFixed(2)} note="Theo giả định beta từng mã, gồm tiền mặt"/>
           </>}
@@ -184,13 +192,13 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
           <Panel title="Đóng góp rủi ro" subtitle="Tỉ lệ phương sai danh mục; tổng bằng 100% khi có cổ phiếu.">{[...risk.holdings].sort((a,b)=>b.riskContribution-a.riskContribution).map(h=><div key={h.symbol}><div className={s.row}><span>{h.symbol}<small className={s.muted}> · vốn {pct(h.weight)}</small></span><span>{pct(h.riskContribution)}</span></div><div className={s.bar}><span style={{width:`${Math.min(100,Math.max(0,h.riskContribution*100))}%`}}/></div></div>)}<p className={s.muted}>Đóng góp có thể âm với vị thế có tác dụng phòng vệ. Phần thanh chỉ hiển thị giá trị dương.</p></Panel>
         </div>
         <Panel title="Tương quan giữa các ngành" subtitle="Lợi suất ngành được gộp từ các mã đang nắm giữ, theo tỉ trọng giá trị cố định. Không đại diện chỉ số ngành toàn thị trường.">{risk.sectors.length ? <Matrix labels={risk.sectors.map(a=>a.name)} values={sectorCorrelation(risk)}/> : <p className={s.empty}>Chưa có ngành để so sánh.</p>}</Panel>
-        <Panel title="Hồ sơ từng mã & bối cảnh Quant" subtitle="Volatility là biến động năm của chuỗi tổng hợp. HMM chỉ có trong báo cáo Quant từng mã, không phải xác suất thắng."><div className={s.scroll}><table className={s.table}><thead><tr><th>Mã</th><th>Biến động năm</th><th>Beta giả định</th><th>Đóng góp rủi ro</th><th>HMM tăng / ngang / giảm</th><th>GARCH σ phiên đầu</th></tr></thead><tbody>{risk.holdings.map(h=>{const model=quantModel(h.symbol);return <tr key={h.symbol}><td>{h.symbol}</td><td>{pct(h.volatility)}</td><td>{h.beta.toFixed(2)}</td><td>{pct(h.riskContribution)}</td><td>{model.hmm ? `${pct(model.hmm.bull,0)} / ${pct(model.hmm.sideways,0)} / ${pct(model.hmm.bear,0)}` : "—"}</td><td>{pct(Math.sqrt(model.variance),2)}</td></tr>;})}</tbody></table></div></Panel>
+        <Panel title="Hồ sơ từng mã & bối cảnh Quant" subtitle="Biến động năm và đóng góp rủi ro dùng cùng chuỗi lợi suất thật với Monte Carlo. HMM chỉ có trong báo cáo Quant từng mã, không phải xác suất thắng."><div className={s.scroll}><table className={s.table}><thead><tr><th>Mã</th><th>Biến động năm</th><th>Beta giả định</th><th>Đóng góp rủi ro</th><th>HMM tăng / ngang / giảm</th><th>GARCH σ phiên đầu</th></tr></thead><tbody>{risk.holdings.map(h=>{const model=safeModel(h.symbol);return <tr key={h.symbol}><td>{h.symbol}</td><td>{pct(h.volatility)}</td><td>{h.beta.toFixed(2)}</td><td>{pct(h.riskContribution)}</td><td>{model?.hmm ? `${pct(model.hmm.bull,0)} / ${pct(model.hmm.sideways,0)} / ${pct(model.hmm.bear,0)}` : "—"}</td><td>{model ? pct(Math.sqrt(model.variance),2) : "—"}</td></tr>;})}</tbody></table></div></Panel>
       </>}
       {tab===2 && risk && <div className={s.scenarioGrid}>
         <section className={`${s.panel} ${s.settings}`}><div className={s.sectionHeading}><div><h2>Thiết lập kịch bản</h2><p className={s.muted}>Cú sốc cộng dồn trong cả kỳ.</p></div></div>
           <div className={s.presets}>{scenarioPresets.map(p=><button key={p.name} className={s.button} aria-pressed={Object.entries(p.settings).every(([k,v])=>scenario[k as keyof Scenario]===v)} onClick={()=>setScenario({...scenario,...p.settings})}>{p.name}</button>)}</div>
-          <ScenarioControls assets={modeledAssets} scenario={scenario} setScenario={setScenario}/>
-          <div className={s.actions}><button className={`${s.button} ${s.primary}`} disabled={busy} onClick={()=>execute("scenario")}><Play size={15}/>{busy ? "Đang tính…" : "Chạy mô phỏng"}</button></div><p className={s.muted}>1.200 đường · seed 42 · Gaussian có tương quan · phương sai kỳ vọng GARCH. Thay thiết lập rồi bấm chạy để cập nhật kết quả.</p>
+          <ScenarioControls assets={modeledAssets} scenario={activeScenario} setScenario={setScenario}/>
+          <div className={s.actions}><button className={`${s.button} ${s.primary}`} disabled={busy} onClick={()=>execute("scenario")}><Play size={15}/>{busy ? "Đang tính…" : "Chạy mô phỏng"}</button></div><p className={s.muted}>4.000 đường · seed 42 · Student-t đa biến có tương quan · một nguồn biến động từ ma trận hiệp phương sai. Thay thiết lập rồi bấm chạy để cập nhật kết quả.</p>
         </section>
         <div className={s.result} aria-busy={busy}>{!run ? <Panel title="Kiểm chứng trước khi ra quyết định"><div className={s.empty}><Activity size={32} style={{margin:"0 auto 18px"}}/><h3>Chọn giả định. Chạy. Đọc khoảng bất định.</h3><p className={s.muted}>Bạn sẽ thấy dải phân vị, tổn thất đuôi, xác suất lỗ và nguồn tác động theo mã/ngành.</p></div></Panel> : <>
           {run.key!==simulationKey && <div className={s.dirty} role="status"><strong>Thiết lập hoặc danh mục đã đổi.</strong> Bên dưới là <strong>kết quả lần chạy trước</strong>; bấm “Chạy mô phỏng” để cập nhật.</div>}
@@ -212,7 +220,7 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
         </div>
         {plan && <>
           {plan.key!==planKey && <div className={s.dirty} role="status"><strong>Danh mục, giới hạn hoặc kịch bản đã đổi.</strong> Đây là <strong>phương án lần trước</strong>; tạo lại để kiểm chứng dữ liệu mới.</div>}
-          <Panel title="Phương án hợp nhất · xem trước" subtitle={`${plan.scenario.horizon} phiên · seed ${plan.scenario.seed} · 1.200 đường mỗi phương án · ngân sách ${pct(plan.limits.budget)}. Số lượng giảm làm tròn lên đến một cổ phiếu, chưa áp quy tắc lô giao dịch.`} tag={plan.result.compliant?"ĐẠT GIỚI HẠN":"CẦN RÀ SOÁT"}>
+          <Panel title="Phương án hợp nhất · xem trước" subtitle={`${plan.scenario.horizon} phiên · seed ${plan.scenario.seed} · 4.000 đường mỗi phương án · ngân sách ${pct(plan.limits.budget)}. Số lượng giữ lại làm tròn xuống theo lô 100 cổ phiếu.`} tag={plan.result.compliant?"ĐẠT GIỚI HẠN":"CẦN RÀ SOÁT"}>
             {plan.result.changes.length ? <div className={s.scroll}><table className={s.table}><thead><tr><th>Mã</th><th>Khối lượng giảm</th><th>Chuyển sang tiền mặt</th></tr></thead><tbody>{plan.result.changes.map(c=><tr key={c.symbol}><td>{c.symbol}</td><td>{money(c.quantity)}</td><td>{money(c.proceeds)} VND</td></tr>)}</tbody></table></div> : <p className={s.muted}>Không cần giảm vị thế theo các giới hạn và giả định đã kiểm chứng.</p>}
             <div className={s.foot}><p className={s.muted}>Phí, thuế, trượt giá, giới hạn thanh khoản và lô giao dịch chưa được tính. Danh mục gốc được giữ nguyên.</p></div>
           </Panel>
@@ -220,7 +228,7 @@ function PortfolioWorkspace({ data }: { data: PortfolioData }) {
         </>}
       </>}
     </div>
-    <SharedEvidence symbols={portfolio.positions.map(position=>position.symbol)} resources={portfolioResources} dataInfo={portfolioDataInfo}/><details className={`${s.panel} ${s.method}`}><summary>Phương pháp, nguồn dữ liệu & giới hạn diễn giải</summary><ul><li>Giá/ngành lấy từ kết quả quét đã công bố gần nhất, đơn vị VND. Pearson/covariance dùng lợi suất close-to-close trên các nến 1D thật có nhãn phiên giao nhau, cùng thứ tự; không sinh thêm chuỗi riêng.</li><li>Biến động năm = độ lệch chuẩn phiên × √252; đóng góp rủi ro = wᵢ(Σw)ᵢ / (wᵀΣw). Beta stress vẫn là giả định, được gộp theo tỉ trọng tài sản; tiền mặt beta 0. Chưa có hồi quy beta với benchmark đồng bộ.</li><li>Phương sai khởi đầu của mỗi mã ước lượng từ phương sai mẫu của chuỗi lợi suất thật của mã đó. Hệ số GARCH α = 0,05 và β = 0,93 là giả định chuẩn, ω suy ra để phương sai dài hạn bằng phương sai mẫu; phương sai kỳ vọng hₜ₊₁ = ω + (α+β)hₜ. Đây không phải hệ số được fit từ báo cáo Quant và không cập nhật phương sai theo từng cú sốc thực hiện.</li><li>Monte Carlo dùng nhiễu Gaussian tương quan, không gắn nhãn GARCH–t. Co tương quan 2% về I, rồi trộn với ma trận toàn số 1 theo mức stress để giữ tính xác định dương. Tương quan dùng chung giữa các kỳ.</li><li>Cú sốc thị trường đi qua beta, cộng cú sốc ngành và riêng mã theo log, phân bổ đều qua kỳ. Drift cơ sở bằng 0 theo kỳ vọng giá, không fit ARIMA/LightGBM. Tiền mặt không sinh lãi.</li><li>Phân vị lấy từ tổng giá trị từng đường chung; VaR/CVaR 95% là lỗ cuối kỳ so với tài sản đầu kỳ, chặn dưới ở 0. CVaR là trung bình 5% đường lỗ nhất. Xác suất chạm ngân sách xét tất cả phiên trong kỳ.</li><li>Trang này không tính HMM; xác suất trạng thái chỉ có trong báo cáo Quant từng mã. Không suy diễn kết quả thành khuyến nghị mua bán thực tế.</li></ul></details>
+    <SharedEvidence symbols={portfolio.positions.map(position=>position.symbol)} resources={portfolioResources} dataInfo={portfolioDataInfo}/><details className={`${s.panel} ${s.method}`}><summary>Phương pháp, nguồn dữ liệu & giới hạn diễn giải</summary><ul><li>Giá/ngành lấy từ kết quả quét đã công bố gần nhất, đơn vị VND. Pearson/covariance dùng lợi suất close-to-close trên các nến 1D thật có nhãn phiên giao nhau, cùng thứ tự; không sinh thêm chuỗi riêng.</li><li>Biến động năm = độ lệch chuẩn phiên × √252; đóng góp rủi ro = wᵢ(Σw)ᵢ / (wᵀΣw). Beta stress vẫn là giả định, được gộp theo tỉ trọng tài sản; tiền mặt beta 0. Chưa có hồi quy beta với benchmark đồng bộ.</li><li>Một nguồn biến động: Monte Carlo dùng đúng phương sai ngày Σᵢᵢ của chuỗi lợi suất thật đã tính biến động năm, đóng góp rủi ro và giới hạn biến động. Phương sai mẫu của từng mã cũng được đăng ký cho cột GARCH σ phiên đầu; hệ số α = 0,05 và β = 0,93 là giả định chuẩn, không phải hệ số fit từ báo cáo Quant, và không đi vào mô phỏng.</li><li>Monte Carlo dùng nhiễu Student-t đa biến ν = 5 chuẩn hóa phương sai đơn vị (một biến trộn chi-bình phương mỗi phiên, giữ tương quan), 4.000 đường, mỗi bước giá chặn theo biên độ sàn HOSE ±7%, HNX ±10%, UPCOM ±15% (không rõ sàn: ±7%). Co tương quan 2% về I, rồi trộn với ma trận toàn số 1 theo mức stress để giữ tính xác định dương. VaR 95% kèm sai số chuẩn batch-means 20 nhóm.</li><li>Cú sốc thị trường đi qua beta, cộng cú sốc ngành và riêng mã theo log, phân bổ đều qua kỳ. Drift cơ sở bằng 0 theo kỳ vọng giá, không fit ARIMA/LightGBM. Tiền mặt không sinh lãi.</li><li>Phân vị lấy từ tổng giá trị từng đường chung; VaR/CVaR 95% là lỗ cuối kỳ so với tài sản đầu kỳ, chặn dưới ở 0. CVaR là trung bình 5% đường lỗ nhất. Xác suất chạm ngân sách xét tất cả phiên trong kỳ.</li><li>Trang này không tính HMM; xác suất trạng thái chỉ có trong báo cáo Quant từng mã. Không suy diễn kết quả thành khuyến nghị mua bán thực tế.</li></ul></details>
     {editor && <PositionEditor position={editor} catalog={catalog} tradingDate={market.tradingDate} onClose={()=>setEditor(null)} onSave={entries=>{
       if (editor === "new") {
         update({...addPortfolioPurchases(portfolio, entries), priceSource:"agr"});

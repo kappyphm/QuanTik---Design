@@ -48,13 +48,13 @@ try {
     await context.addCookies([{ name: "quantik_user_refresh", value: state.refresh_cookie, domain: "127.0.0.1", path: "/api/v1/auth", httpOnly: true, sameSite: "Strict" }]);
     const page = await context.newPage(), errors = [], results = [];
     page.on("pageerror", error => errors.push(error.message));
-    page.on("response", response => { if (/\/screenings\/[^/]+\/board$/.test(response.url())) results.push(response); });
+    page.on("response", response => { if (/\/screenings\/[^/]+\/(board$|results)/.test(response.url())) results.push(response); });
     await page.goto(`${origin}/screener`);
     assert.equal(await page.getByRole("button", { name: /Kích hoạt quét|Quét lại/ }).count(), 0);
-    await page.getByRole("button", {name: "Kích hoạt kết quả"}).click();
+    await page.getByRole("button", { name: "Kích hoạt kết quả" }).click();
     await page.getByRole("button", { name: "FPT", exact: true }).first().waitFor();
-    const best = page.getByRole("region", { name: "5 mã tốt nhất", exact: true });
-    const worst = page.getByRole("region", { name: "5 mã nên tránh nhất", exact: true });
+    const best = page.getByRole("region", { name: "5 mã xếp hạng cao nhất", exact: true });
+    const worst = page.getByRole("region", { name: "5 mã cần thận trọng", exact: true });
     assert.equal(await best.locator("tbody tr").count(), 5);
     assert.equal(await worst.locator("tbody tr").count(), 5);
     assert.equal(await page.getByRole("navigation", { name: "Phân trang screening" }).count(), 0);
@@ -62,14 +62,17 @@ try {
     assert.equal(await page.getByText("Xem tiêu chí và lý do", { exact: true }).count(), 0);
     assert.equal(await page.getByLabel("Ca công bố", { exact: true }).count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    assert.equal(results.length, 1);
-    for (const response of results) {
+    // One metered /board read, or two /results reads on a server without /board (its 404 is not counted).
+    const served = results.filter(response => response.status() !== 404);
+    assert(served.length === 1 || served.length === 2, `unexpected screening reads: ${served.length}`);
+    for (const response of served) {
       assert.equal(response.status(), 200);
       const payload = await response.json();
       assert.equal(payload.run_id, state.run_id);
-      assert.equal(payload.overall.length, 5);
-      assert.equal(payload.distribution.length, 5);
-      assert([...payload.overall, ...payload.distribution].every(item => item.groups && !item.policy_version && !item.groups.STRONG.criteria));
+      const items = payload.overall ? [...payload.overall, ...payload.distribution] : payload.items;
+      if (payload.overall) assert(payload.overall.length === 5 && payload.distribution.length === 5);
+      else assert(payload.items.length === 5 && ["OVERALL", "DISTRIBUTION"].includes(payload.group));
+      assert(items.every(item => item.groups && !item.policy_version && !item.groups.STRONG.criteria));
     }
     fs.mkdirSync(path.join(root, "frontend/test-results/screening"), { recursive: true });
     await page.screenshot({ path: path.join(root, `frontend/test-results/screening/backend-${viewport.width}.png`), fullPage: true });
@@ -92,7 +95,7 @@ try {
     });
     assert.deepEqual(entitlement, { status: 200, created: 0, remaining: 20 });
     assert.deepEqual(errors, []);
-    console.log(`Fixture API browser ${viewport.width}px: two top-five tables from 80 symbols, detail modal, cookie/proxy authorization, analysis quota unchanged, no overflow/errors PASS`);
+    console.log(`Fixture API browser ${viewport.width}px: two top-five tables from 80 symbols via ${served.length === 1 ? "/board" : "/results fallback"}, detail modal, cookie/proxy authorization, analysis quota unchanged, no overflow/errors PASS`);
     // Rotation changed the cookie; preserve it for the next independent viewport.
     state.refresh_cookie = (await context.cookies()).find(cookie => cookie.name === "quantik_user_refresh").value;
     await context.close();

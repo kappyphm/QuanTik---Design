@@ -7,7 +7,7 @@ const compileCombined=()=>{const out=buildSync({stdin:{contents:"export * from '
 const engine=compile('portfolio-engine.ts'),data=compile('portfolio.ts'),sim=compileCombined(),adapter=sim;
 // Fork nạp dữ liệu thật qua loadPortfolioData; test dùng fixture tổng hợp xác định từ assetDefinitions.
 const OBSERVATIONS=60;
-const fixtureMeta={FPT:{name:'FPT',sector:'Công nghệ',price:120000},VCB:{name:'Vietcombank',sector:'Ngân hàng',price:90000},HPG:{name:'Hòa Phát',sector:'Thép',price:27000},MBB:{name:'MB Bank',sector:'Ngân hàng',price:24000},SSI:{name:'SSI',sector:'Chứng khoán',price:35000},VNM:{name:'Vinamilk',sector:'Tiêu dùng',price:65000}};
+const fixtureMeta={FPT:{name:'FPT',sector:'Công nghệ',price:400000},VCB:{name:'Vietcombank',sector:'Ngân hàng',price:90000},HPG:{name:'Hòa Phát',sector:'Thép',price:27000},MBB:{name:'MB Bank',sector:'Ngân hàng',price:24000},SSI:{name:'SSI',sector:'Chứng khoán',price:35000},VNM:{name:'Vinamilk',sector:'Tiêu dùng',price:65000}};
 const seededReturns=(seed,vol)=>{let s=seed;const next=()=>{s=(s*1103515245+12345)%2147483648;return s/2147483648;};return Array.from({length:OBSERVATIONS},()=>(next()-0.5)*2*vol);};
 const assets=data.assetDefinitions.map((def,i)=>({...def,...fixtureMeta[def.symbol],returns:seededReturns(1234+i*777,0.012+def.beta*0.004)}));
 for(const a of assets){const mean=a.returns.reduce((s,v)=>s+v,0)/a.returns.length;adapter.registerQuantVariance(a.symbol,a.returns.reduce((s,v)=>s+(v-mean)**2,0)/(a.returns.length-1));}
@@ -70,7 +70,7 @@ test('Cú sốc thị trường, ngành, riêng mã chỉ tác động đúng đ
 });
 test('Monte Carlo cố định seed, phân vị có thứ tự, histogram đủ đường, CVaR ≥ VaR',()=>{
   const p=samples[0].portfolio,s={...sim.defaultScenario,marketShock:-.08},original=JSON.stringify(p),a=sim.simulatePortfolio(p,assets,s),b=sim.simulatePortfolio(p,assets,s);
-  assert.deepEqual(a,b);assert.equal(JSON.stringify(p),original);assert.equal(a.cone.length,21);assert.equal(a.histogram.reduce((sum,h)=>sum+h.count,0),1200);
+  assert.deepEqual(a,b);assert.equal(JSON.stringify(p),original);assert.equal(a.cone.length,21);assert.equal(a.histogram.reduce((sum,h)=>sum+h.count,0),4000);
   for(const c of a.cone)assert.ok(c.p05<=c.p25&&c.p25<=c.p50&&c.p50<=c.p75&&c.p75<=c.p95);
   assert.ok(a.cvar95>=a.var95);assert.ok(a.breachProbability>=0&&a.breachProbability<=1);assert.ok(a.lossProbability>=0&&a.lossProbability<=1);
   near(a.attribution.reduce((sum,h)=>sum+h.mean,0),a.mean-a.total,.0001);
@@ -99,4 +99,26 @@ test('Phương án hợp nhất không bán trùng, không tăng vị thế, gi�
 test('Từ chối thiết lập ngoài miền và thiếu model, không âm thầm fallback',()=>{
   for(const change of [{horizon:0},{stress:1.1},{volatility:NaN},{marketShock:-1},{sector:'BAD'},{symbol:'BAD'},{budget:0},{seed:-1},{seed:2**40}])assert.throws(()=>sim.simulatePortfolio(samples[0].portfolio,assets,{...sim.defaultScenario,...change},100));
   assert.throws(()=>sim.rebalancePreview(samples[0].portfolio,assets,{...sim.defaultLimits,stock:0},sim.defaultScenario));
+});
+
+test('Biên độ giá theo sàn và lô 100 khi giảm vị thế',()=>{
+  assert.equal(sim.priceLimit('HOSE'),0.07);assert.equal(sim.priceLimit('HNX'),0.1);assert.equal(sim.priceLimit('UPCOM'),0.15);assert.equal(sim.priceLimit(undefined),0.07);
+  assert.equal(sim.lotRound(250,1000),200);assert.equal(sim.lotRound(1200,1000),1000);assert.equal(sim.lotRound(99,150),0);
+  const p=samples[0].portfolio,plan=sim.rebalancePreview(p,assets,{...sim.defaultLimits,stock:.12},sim.defaultScenario);
+  for(const c of plan.changes){const held=p.positions.find(x=>x.symbol===c.symbol).quantity;assert.ok((held-c.quantity)%100===0||held-c.quantity===0||c.quantity===held,`${c.symbol} lot`);near(c.netProceeds,c.proceeds*(1-engine.SELL_COST_RATE),1e-6);}
+});
+test('Rủi ro: HHI, lãi/lỗ sau thuế phí bán',()=>{
+  const p=samples[0].portfolio,r=engine.portfolioRisk(p,assets),w=r.holdings.map(h=>h.value/r.equity);
+  near(r.hhi,w.reduce((s,x)=>s+x*x,0),1e-9);near(r.effectiveHoldings,1/r.hhi,1e-9);near(r.netProfit,r.profit-r.equity*engine.SELL_COST_RATE,1e-6);
+});
+test('Dữ liệu thật: căn phiên chung và beta hồi quy',()=>{
+  const live=compile('portfolio-live.ts');
+  const a={symbol:'A',bars:[{session:'2026-01-02',close:10},{session:'2026-01-05',close:11},{session:'2026-01-06',close:12.1},{session:'2026-01-07',close:12.1}]};
+  const b={symbol:'B',bars:[{session:'2026-01-02',close:20},{session:'2026-01-06',close:22},{session:'2026-01-07',close:23.1}]};
+  const r=live.alignSessions([a,b]);
+  assert.deepEqual(r.sessions,['2026-01-06','2026-01-07']);near(r.returns[0][0],.21);near(r.returns[1][0],.1);near(r.returns[0][1],0);
+  const m=Array.from({length:60},(_,i)=>Math.sin(i)/100),x=m.map((v,i)=>1.5*v+(i%3-1)*1e-4);
+  near(live.regressionBeta(x,m),1.5,.02);assert.equal(live.regressionBeta([1,2],[1,2]),null);
+  const s={cash:5,positions:[{symbol:'FPT',quantity:100,cost:90000}]};
+  assert.deepEqual(live.fromServerPortfolio(live.toServerPortfolio(s)),s);
 });

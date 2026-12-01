@@ -69,7 +69,11 @@ function RequestPanel({ symbol, compact = false }: { symbol: string; compact?: b
             } else {
               setSessionNotice(`Chưa có phiên trước đủ điều kiện cho ${symbol} trong 60 phiên gần đây.`);
             }
-          } catch (err) { setError(err as Error); }
+          } catch (err) {
+            // Servers before quantik-server cc16bb6 do not have this route; it is not a NOT_FOUND result.
+            if (err instanceof ApiError && err.status === 404 && err.code !== "NOT_FOUND") setSessionNotice("Máy chủ chưa hỗ trợ tìm phiên trước. Chọn phiên thủ công trong danh sách.");
+            else setError(err as Error);
+          }
           finally { setSearching(false); }
         }}>{searching ? "Đang tìm phiên…" : "Chọn phiên trước gần nhất đủ dữ liệu"}</button>
       </>}
